@@ -291,6 +291,8 @@ fn main() -> windows::core::Result<()> {
             hInstance: instance.into(),
             lpszClassName: class_name,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // Icon id 1 from pctemp.rc (shown in Alt-Tab and Task Manager).
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
