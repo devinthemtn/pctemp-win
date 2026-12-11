@@ -16,7 +16,8 @@ Temperatures come from [LibreHardwareMonitor](https://github.com/LibreHardwareMo
 ## Using it
 
 - **Drag** anywhere on it to move it. The position is saved in `%APPDATA%\PcTemp\pos.txt`.
-- **Right-click** for *Always on top* and *Exit*.
+- **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top* and *Exit*.
+  *Start* runs LHM as administrator (you'll get a UAC prompt). It looks for `LibreHardwareMonitor.exe` in the saved location, next to `pctemp.exe`, under Program Files / `%LOCALAPPDATA%\Programs`, and in winget's package folder; if it can't find it, it asks you once and remembers the choice in `%APPDATA%\PcTemp\lhm.txt`.
 - Colours: green < 70 °C, amber 70–84 °C, red ≥ 85 °C.
 - It shows `LHM: no data` when it can't reach LHM's web server, and `--` for a sensor it can't find.
 

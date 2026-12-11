@@ -11,6 +11,8 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -23,6 +25,8 @@ const REFRESH: Duration = Duration::from_secs(2);
 
 const CMD_TOPMOST: usize = 1;
 const CMD_EXIT: usize = 2;
+const CMD_START_LHM: usize = 3;
+const CMD_LOCATE_LHM: usize = 4;
 
 const BG: COLORREF = rgb(24, 24, 28);
 const FG_DIM: COLORREF = rgb(150, 150, 160);
@@ -53,9 +57,12 @@ fn temp_color(t: f32) -> COLORREF {
 
 // ---------- position persistence ----------
 
+fn settings_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("PcTemp"))
+}
+
 fn settings_path() -> Option<std::path::PathBuf> {
-    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("PcTemp");
-    Some(dir.join("pos.txt"))
+    Some(settings_dir()?.join("pos.txt"))
 }
 
 /// Returns (x, y, topmost).
@@ -84,6 +91,94 @@ fn save_settings(hwnd: HWND) {
 
 fn point_on_screen(x: i32, y: i32) -> bool {
     unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+// ---------- LibreHardwareMonitor launching ----------
+
+const LHM_EXE: &str = "LibreHardwareMonitor.exe";
+
+fn lhm_path_file() -> Option<std::path::PathBuf> {
+    Some(settings_dir()?.join("lhm.txt"))
+}
+
+fn save_lhm_path(path: &std::path::Path) {
+    if let Some(file) = lhm_path_file() {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, path.to_string_lossy().as_bytes());
+    }
+}
+
+/// Saved path first, then the usual places LHM ends up in.
+fn find_lhm() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let saved = lhm_path_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|s| PathBuf::from(s.trim()));
+    let mut candidates: Vec<PathBuf> = saved.into_iter().collect();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+        candidates.push(dir.join(LHM_EXE));
+        candidates.push(dir.join("LibreHardwareMonitor").join(LHM_EXE));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+            candidates.push(base.join("LibreHardwareMonitor").join(LHM_EXE));
+            candidates.push(base.join("Programs").join("LibreHardwareMonitor").join(LHM_EXE));
+        }
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    // winget: %LOCALAPPDATA%\Microsoft\WinGet\Packages\LibreHardwareMonitor.LibreHardwareMonitor_*\
+    let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\WinGet\\Packages");
+    std::fs::read_dir(packages)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("LibreHardwareMonitor"))
+        .map(|e| e.path().join(LHM_EXE))
+        .find(|p| p.is_file())
+}
+
+/// Asks the user where LibreHardwareMonitor.exe is.
+fn pick_lhm(hwnd: HWND) -> Option<std::path::PathBuf> {
+    let mut buf = [0u16; 1024];
+    let filter: Vec<u16> = "LibreHardwareMonitor\0LibreHardwareMonitor.exe\0Programs (*.exe)\0*.exe\0\0"
+        .encode_utf16()
+        .collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: w!("Locate LibreHardwareMonitor.exe"),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    save_lhm_path(&path);
+    Some(path)
+}
+
+/// Starts LHM elevated (it needs admin to read the sensors); Windows shows the UAC prompt.
+fn start_lhm(hwnd: HWND) {
+    let Some(path) = find_lhm().or_else(|| pick_lhm(hwnd)) else { return };
+    let file = wide(&path.to_string_lossy());
+    let dir = path.parent().map(|d| wide(&d.to_string_lossy())).unwrap_or_else(|| wide(""));
+    let result = unsafe {
+        ShellExecuteW(Some(hwnd), w!("runas"), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR(dir.as_ptr()), SW_SHOWNORMAL)
+    };
+    // Values <= 32 are errors. A cancelled UAC prompt (ERROR_CANCELLED) is not worth a message.
+    let code = result.0 as isize;
+    if code <= 32 && unsafe { GetLastError() } != ERROR_CANCELLED {
+        let msg = wide(&format!("Could not start {}\n(error {code})", path.display()));
+        unsafe { MessageBoxW(Some(hwnd), PCWSTR(msg.as_ptr()), w!("PC Temp"), MB_OK | MB_ICONWARNING) };
+    }
 }
 
 // ---------- painting ----------
@@ -192,6 +287,9 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let top_flags = if TOPMOST.load(Ordering::Relaxed) { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_START_LHM, w!("Start LibreHardwareMonitor"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_LOCATE_LHM, w!("Locate LibreHardwareMonitor..."));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, top_flags, CMD_TOPMOST, w!("Always on top"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit"));
@@ -207,6 +305,10 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
                 let after = if now { HWND_TOPMOST } else { HWND_NOTOPMOST };
                 let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 save_settings(hwnd);
+            }
+            CMD_START_LHM => start_lhm(hwnd),
+            CMD_LOCATE_LHM => {
+                let _ = pick_lhm(hwnd);
             }
             CMD_EXIT => {
                 let _ = DestroyWindow(hwnd);
