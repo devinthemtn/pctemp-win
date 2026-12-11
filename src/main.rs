@@ -55,13 +55,24 @@ struct Thresholds {
 const CPU_LIMITS: Thresholds = Thresholds { warm: 70.0, hot: 85.0 };
 const GPU_LIMITS: Thresholds = Thresholds { warm: 65.0, hot: 80.0 };
 
+/// How many °C below `warm` the green starts fading towards amber.
+const FADE_IN: f32 = 10.0;
+
+/// Mixes two colours: `f` = 0 gives `a`, 1 gives `b`.
+fn blend(a: COLORREF, b: COLORREF, f: f32) -> COLORREF {
+    let f = f.clamp(0.0, 1.0);
+    let ch = |c: COLORREF, shift: u32| ((c.0 >> shift) & 0xFF) as f32;
+    let mix = |shift| (ch(a, shift) + (ch(b, shift) - ch(a, shift)) * f).round() as u8;
+    rgb(mix(0), mix(8), mix(16))
+}
+
+/// Green until `warm - FADE_IN`, fades to full amber at `warm`, then to full red at `hot`.
 fn temp_color(t: f32, limits: Thresholds) -> COLORREF {
-    if t >= limits.hot {
-        HOT
-    } else if t >= limits.warm {
-        WARM
+    let Thresholds { warm, hot } = limits;
+    if t >= warm {
+        blend(WARM, HOT, (t - warm) / (hot - warm))
     } else {
-        OK
+        blend(OK, WARM, (t - (warm - FADE_IN)) / FADE_IN)
     }
 }
 
@@ -477,21 +488,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpu_thresholds() {
-        assert_eq!(temp_color(69.9, CPU_LIMITS), OK);
+    fn cpu_anchor_colors() {
+        assert_eq!(temp_color(30.0, CPU_LIMITS), OK);
+        assert_eq!(temp_color(60.0, CPU_LIMITS), OK);
         assert_eq!(temp_color(70.0, CPU_LIMITS), WARM);
-        assert_eq!(temp_color(84.9, CPU_LIMITS), WARM);
         assert_eq!(temp_color(85.0, CPU_LIMITS), HOT);
+        assert_eq!(temp_color(105.0, CPU_LIMITS), HOT);
     }
 
     #[test]
-    fn gpu_thresholds_are_lower() {
-        assert_eq!(temp_color(64.9, GPU_LIMITS), OK);
+    fn gpu_anchors_are_lower() {
+        assert_eq!(temp_color(55.0, GPU_LIMITS), OK);
         assert_eq!(temp_color(65.0, GPU_LIMITS), WARM);
-        assert_eq!(temp_color(79.9, GPU_LIMITS), WARM);
         assert_eq!(temp_color(80.0, GPU_LIMITS), HOT);
-        // The same reading can be amber on the CPU and red on the GPU.
-        assert_eq!(temp_color(82.0, CPU_LIMITS), WARM);
+        // The same reading is still fading on the CPU but fully red on the GPU.
+        assert_ne!(temp_color(82.0, CPU_LIMITS), HOT);
         assert_eq!(temp_color(82.0, GPU_LIMITS), HOT);
+    }
+
+    #[test]
+    fn fades_between_anchors() {
+        // Halfway from green to amber, and from amber to red.
+        assert_eq!(temp_color(65.0, CPU_LIMITS), blend(OK, WARM, 0.5));
+        assert_eq!(temp_color(77.5, CPU_LIMITS), blend(WARM, HOT, 0.5));
+        assert_ne!(temp_color(65.0, CPU_LIMITS), OK);
+        assert_ne!(temp_color(65.0, CPU_LIMITS), WARM);
+    }
+
+    #[test]
+    fn blend_endpoints_and_midpoint() {
+        assert_eq!(blend(OK, HOT, 0.0), OK);
+        assert_eq!(blend(OK, HOT, 1.0), HOT);
+        assert_eq!(blend(rgb(0, 100, 200), rgb(100, 200, 0), 0.5), rgb(50, 150, 100));
     }
 }
