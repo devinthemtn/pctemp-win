@@ -45,10 +45,20 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn temp_color(t: f32) -> COLORREF {
-    if t >= 85.0 {
+/// Warm and hot thresholds in °C. GPUs throttle sooner than CPUs, so theirs are lower.
+#[derive(Clone, Copy)]
+struct Thresholds {
+    warm: f32,
+    hot: f32,
+}
+
+const CPU_LIMITS: Thresholds = Thresholds { warm: 70.0, hot: 85.0 };
+const GPU_LIMITS: Thresholds = Thresholds { warm: 65.0, hot: 80.0 };
+
+fn temp_color(t: f32, limits: Thresholds) -> COLORREF {
+    if t >= limits.hot {
         HOT
-    } else if t >= 70.0 {
+    } else if t >= limits.warm {
         WARM
     } else {
         OK
@@ -250,19 +260,19 @@ unsafe fn paint(hwnd: HWND) {
             }
             Some(Temps { cpu, gpu }) => {
                 // Hide the GPU row when there is no GPU temperature (e.g. integrated graphics).
-                let mut rows = vec![("CPU", cpu)];
+                let mut rows = vec![("CPU", cpu, CPU_LIMITS)];
                 if gpu.is_some() {
-                    rows.push(("GPU", gpu));
+                    rows.push(("GPU", gpu, GPU_LIMITS));
                 }
                 let row_h = h / rows.len() as i32;
-                for (i, (label, val)) in rows.into_iter().enumerate() {
+                for (i, (label, val, limits)) in rows.into_iter().enumerate() {
                     let top = i as i32 * row_h;
                     let row = RECT { left: pad, top, right: w - pad, bottom: top + row_h };
                     SelectObject(mem, label_font.into());
                     draw_text(mem, label, &row, FG_DIM, DT_LEFT);
                     SelectObject(mem, value_font.into());
                     match val {
-                        Some(t) => draw_text(mem, &format!("{:.0}°C", t), &row, temp_color(t), DT_RIGHT),
+                        Some(t) => draw_text(mem, &format!("{:.0}°C", t), &row, temp_color(t, limits), DT_RIGHT),
                         None => draw_text(mem, "--", &row, FG_DIM, DT_RIGHT),
                     }
                 }
@@ -460,4 +470,28 @@ fn main() -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_thresholds() {
+        assert_eq!(temp_color(69.9, CPU_LIMITS), OK);
+        assert_eq!(temp_color(70.0, CPU_LIMITS), WARM);
+        assert_eq!(temp_color(84.9, CPU_LIMITS), WARM);
+        assert_eq!(temp_color(85.0, CPU_LIMITS), HOT);
+    }
+
+    #[test]
+    fn gpu_thresholds_are_lower() {
+        assert_eq!(temp_color(64.9, GPU_LIMITS), OK);
+        assert_eq!(temp_color(65.0, GPU_LIMITS), WARM);
+        assert_eq!(temp_color(79.9, GPU_LIMITS), WARM);
+        assert_eq!(temp_color(80.0, GPU_LIMITS), HOT);
+        // The same reading can be amber on the CPU and red on the GPU.
+        assert_eq!(temp_color(82.0, CPU_LIMITS), WARM);
+        assert_eq!(temp_color(82.0, GPU_LIMITS), HOT);
+    }
 }
