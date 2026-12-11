@@ -15,6 +15,7 @@ Temperatures come from [LibreHardwareMonitor](https://github.com/LibreHardwareMo
 
 ## Using it
 
+- It's a single row, small enough to sit on a window's title bar: 150 × 26 px with CPU and GPU, or 80 × 26 px when there's no GPU temperature (scaled with your display).
 - **Drag** anywhere on it to move it. The position is saved in `%APPDATA%\PcTemp\pos.txt`.
 - **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top* and *Exit*.
   *Start* runs LHM as administrator (you'll get a UAC prompt). It looks for `LibreHardwareMonitor.exe` in the saved location, next to `pctemp.exe`, under Program Files / `%LOCALAPPDATA%\Programs`, and in winget's package folder; if it can't find it, it asks you once and remembers the choice in `%APPDATA%\PcTemp\lhm.txt`.

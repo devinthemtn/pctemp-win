@@ -17,8 +17,10 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+/// Width with CPU and GPU side by side, and with CPU only (in 96-DPI pixels).
 const BASE_W: i32 = 150;
-const BASE_H: i32 = 60;
+const BASE_W_CPU_ONLY: i32 = 80;
+const BASE_H: i32 = 26;
 const ALPHA: u8 = 235;
 const TIMER_ID: usize = 1;
 const REFRESH: Duration = Duration::from_secs(2);
@@ -258,11 +260,12 @@ unsafe fn paint(hwnd: HWND) {
         let _ = DeleteObject(bg.into());
         SetBkMode(mem, TRANSPARENT);
 
-        let label_font = make_font(hwnd, 15, false);
-        let value_font = make_font(hwnd, 20, true);
+        let label_font = make_font(hwnd, 12, false);
+        let value_font = make_font(hwnd, 15, true);
         let old_font = SelectObject(mem, label_font.into());
 
-        let pad = scale(hwnd, 12);
+        let pad = scale(hwnd, 8);
+        let gap = scale(hwnd, 10);
         let state = TEMPS.get().and_then(|t| *t.lock().unwrap());
 
         match state {
@@ -270,21 +273,23 @@ unsafe fn paint(hwnd: HWND) {
                 draw_text(mem, "LHM: no data", &client, FG_DIM, DT_CENTER);
             }
             Some(Temps { cpu, gpu }) => {
-                // Hide the GPU row when there is no GPU temperature (e.g. integrated graphics).
-                let mut rows = vec![("CPU", cpu, CPU_LIMITS)];
+                // One row, one column per sensor, so it fits in a title bar.
+                // Hide the GPU column when there is no GPU temperature (e.g. integrated graphics).
+                let mut cols = vec![("CPU", cpu, CPU_LIMITS)];
                 if gpu.is_some() {
-                    rows.push(("GPU", gpu, GPU_LIMITS));
+                    cols.push(("GPU", gpu, GPU_LIMITS));
                 }
-                let row_h = h / rows.len() as i32;
-                for (i, (label, val, limits)) in rows.into_iter().enumerate() {
-                    let top = i as i32 * row_h;
-                    let row = RECT { left: pad, top, right: w - pad, bottom: top + row_h };
+                let n = cols.len() as i32;
+                let col_w = (w - 2 * pad - gap * (n - 1)) / n;
+                for (i, (label, val, limits)) in cols.into_iter().enumerate() {
+                    let left = pad + i as i32 * (col_w + gap);
+                    let cell = RECT { left, top: 0, right: left + col_w, bottom: h };
                     SelectObject(mem, label_font.into());
-                    draw_text(mem, label, &row, FG_DIM, DT_LEFT);
+                    draw_text(mem, label, &cell, FG_DIM, DT_LEFT);
                     SelectObject(mem, value_font.into());
                     match val {
-                        Some(t) => draw_text(mem, &format!("{:.0}°C", t), &row, temp_color(t, limits), DT_RIGHT),
-                        None => draw_text(mem, "--", &row, FG_DIM, DT_RIGHT),
+                        Some(t) => draw_text(mem, &format!("{:.0}°C", t), &cell, temp_color(t, limits), DT_RIGHT),
+                        None => draw_text(mem, "--", &cell, FG_DIM, DT_RIGHT),
                     }
                 }
             }
@@ -299,6 +304,21 @@ unsafe fn paint(hwnd: HWND) {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Narrows the window when there is no GPU reading, widens it when one appears.
+/// Keeps the left edge in place.
+fn fit_width(hwnd: HWND) {
+    let gpu_shown = match TEMPS.get().and_then(|t| *t.lock().unwrap()) {
+        Some(Temps { gpu, .. }) => gpu.is_some(),
+        None => true, // "LHM: no data" needs the full width.
+    };
+    let want = scale(hwnd, if gpu_shown { BASE_W } else { BASE_W_CPU_ONLY });
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && r.right - r.left != want {
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, want, r.bottom - r.top, flags) };
     }
 }
 
@@ -367,6 +387,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             // Ignore double-click-on-caption (would try to maximize).
             WM_NCLBUTTONDBLCLK => LRESULT(0),
             WM_TIMER => {
+                fit_width(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
@@ -463,7 +484,7 @@ fn main() -> windows::core::Result<()> {
         )?;
 
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), ALPHA, LWA_ALPHA);
-        let corner = DWMWCP_ROUND;
+        let corner = DWMWCP_ROUNDSMALL;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
