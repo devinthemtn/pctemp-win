@@ -2,11 +2,11 @@
 
 mod sensors;
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use sensors::{Shared, Temps};
+use sensors::{Readings, Shared};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -17,10 +17,11 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-/// Width with CPU and GPU side by side, and with CPU only (in 96-DPI pixels).
-const BASE_W: i32 = 150;
-const BASE_W_CPU_ONLY: i32 = 80;
-const BASE_H: i32 = 26;
+/// Single-row layout (96-DPI pixels): one column per reading.
+const ROW_COL_W: i32 = 70;
+const ROW_PAD: i32 = 8;
+const ROW_GAP: i32 = 8;
+const ROW_H: i32 = 26;
 const ALPHA: u8 = 235;
 const TIMER_ID: usize = 1;
 const REFRESH: Duration = Duration::from_secs(2);
@@ -31,9 +32,13 @@ const CMD_START_LHM: usize = 3;
 const CMD_LOCATE_LHM: usize = 4;
 /// Shape submenu: CMD_STYLE + Style::id().
 const CMD_STYLE: usize = 10;
+/// Show submenu: CMD_SHOW + index in Metric::ALL.
+const CMD_SHOW: usize = 30;
 
 const BG: COLORREF = rgb(24, 24, 28);
 const FG_DIM: COLORREF = rgb(150, 150, 160);
+/// Values that have no good or bad, like network speed.
+const FG_PLAIN: COLORREF = rgb(205, 205, 215);
 const OK: COLORREF = rgb(110, 220, 140);
 const WARM: COLORREF = rgb(245, 185, 70);
 const HOT: COLORREF = rgb(245, 90, 80);
@@ -49,11 +54,21 @@ static TEMPS: OnceLock<Shared> = OnceLock::new();
 static TOPMOST: AtomicBool = AtomicBool::new(true);
 /// Current `Style::id()`.
 static STYLE: AtomicU8 = AtomicU8::new(0);
+/// Readings ticked in the Show menu, one `Metric::bit()` each.
+static SHOWN: AtomicU32 = AtomicU32::new(DEFAULT_SHOWN);
 /// (width, height, style) the window shape was last built for.
 static LAST_SHAPE: Mutex<Option<(i32, i32, Style)>> = Mutex::new(None);
 
 fn style() -> Style {
     Style::from_id(STYLE.load(Ordering::Relaxed))
+}
+
+fn shown() -> u32 {
+    SHOWN.load(Ordering::Relaxed)
+}
+
+fn readings() -> Option<Readings> {
+    TEMPS.get().and_then(|t| *t.lock().unwrap())
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -73,8 +88,16 @@ struct Thresholds {
 
 const CPU_LIMITS: Thresholds = Thresholds { warm: 70.0, hot: 85.0 };
 const GPU_LIMITS: Thresholds = Thresholds { warm: 65.0, hot: 80.0 };
+/// NVMe drives start throttling around 70 °C.
+const DISK_LIMITS: Thresholds = Thresholds { warm: 55.0, hot: 70.0 };
+/// Percent busy (CPU and GPU load).
+const LOAD_LIMITS: Thresholds = Thresholds { warm: 75.0, hot: 95.0 };
+/// Percent full (memory and disk).
+const FULL_LIMITS: Thresholds = Thresholds { warm: 85.0, hot: 95.0 };
+/// Percent of battery *used*, so 20% charge is full amber and 10% full red.
+const BATTERY_LIMITS: Thresholds = Thresholds { warm: 80.0, hot: 90.0 };
 
-/// How many °C below `warm` the green starts fading towards amber.
+/// How far (°C, or percentage points) below `warm` the green starts fading towards amber.
 const FADE_IN: f32 = 10.0;
 
 /// Mixes two colours: `f` = 0 gives `a`, 1 gives `b`.
@@ -95,6 +118,160 @@ fn temp_color(t: f32, limits: Thresholds) -> COLORREF {
     }
 }
 
+// ---------- readings ----------
+
+/// The readings the Show menu offers, in column order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Metric {
+    CpuTemp,
+    GpuTemp,
+    CpuLoad,
+    GpuLoad,
+    MemUsed,
+    DiskFree,
+    DiskTemp,
+    Battery,
+    NetDown,
+}
+
+/// CPU and GPU temperature, as before the Show menu existed.
+const DEFAULT_SHOWN: u32 = 0b11;
+
+impl Metric {
+    const ALL: [Metric; 9] = [
+        Metric::CpuTemp,
+        Metric::GpuTemp,
+        Metric::CpuLoad,
+        Metric::GpuLoad,
+        Metric::MemUsed,
+        Metric::DiskFree,
+        Metric::DiskTemp,
+        Metric::Battery,
+        Metric::NetDown,
+    ];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&m| m == self).unwrap()
+    }
+
+    /// Saved in pos.txt, so the order of ALL must not change.
+    fn bit(self) -> u32 {
+        1 << self.index()
+    }
+
+    /// Short, so it fits in the smallest shape.
+    fn label(self) -> &'static str {
+        match self {
+            Metric::CpuTemp => "CPU",
+            Metric::GpuTemp => "GPU",
+            Metric::CpuLoad => "LOAD",
+            Metric::GpuLoad => "GPU%",
+            Metric::MemUsed => "RAM",
+            Metric::DiskFree => "FREE",
+            Metric::DiskTemp => "DISK",
+            Metric::Battery => "BAT",
+            Metric::NetDown => "NET",
+        }
+    }
+
+    fn menu_name(self) -> PCWSTR {
+        match self {
+            Metric::CpuTemp => w!("CPU temperature"),
+            Metric::GpuTemp => w!("GPU temperature"),
+            Metric::CpuLoad => w!("CPU load"),
+            Metric::GpuLoad => w!("GPU load"),
+            Metric::MemUsed => w!("Memory used"),
+            Metric::DiskFree => w!("Disk free space"),
+            Metric::DiskTemp => w!("Disk temperature"),
+            Metric::Battery => w!("Battery charge"),
+            Metric::NetDown => w!("Network download"),
+        }
+    }
+
+    fn reading(self, r: &Readings) -> Option<f32> {
+        match self {
+            Metric::CpuTemp => r.cpu_temp,
+            Metric::GpuTemp => r.gpu_temp,
+            Metric::CpuLoad => r.cpu_load,
+            Metric::GpuLoad => r.gpu_load,
+            Metric::MemUsed => r.mem_used,
+            Metric::DiskFree => r.disk_free,
+            Metric::DiskTemp => r.disk_temp,
+            Metric::Battery => r.battery,
+            Metric::NetDown => r.net_down,
+        }
+    }
+
+    /// The value as shown, at most about five characters, and its colour.
+    fn display(self, v: f32, r: &Readings) -> (String, COLORREF) {
+        let temp = |limits| (format!("{v:.0}°C"), temp_color(v, limits));
+        let pct = |limits| (format!("{v:.0}%"), temp_color(v, limits));
+        match self {
+            Metric::CpuTemp => temp(CPU_LIMITS),
+            Metric::GpuTemp => temp(GPU_LIMITS),
+            Metric::DiskTemp => temp(DISK_LIMITS),
+            Metric::CpuLoad | Metric::GpuLoad => pct(LOAD_LIMITS),
+            Metric::MemUsed => pct(FULL_LIMITS),
+            Metric::Battery => (format!("{v:.0}%"), temp_color(100.0 - v, BATTERY_LIMITS)),
+            Metric::DiskFree => {
+                // Coloured by how full the drive is, not by the GB left.
+                let color = r.disk_used.map_or(FG_PLAIN, |used| temp_color(used, FULL_LIMITS));
+                (format_gb(v), color)
+            }
+            Metric::NetDown => (format_speed(v), FG_PLAIN),
+        }
+    }
+}
+
+/// 3.4G, 34G, 1.2T
+fn format_gb(gb: f32) -> String {
+    match gb {
+        g if g < 10.0 => format!("{g:.1}G"),
+        g if g < 1000.0 => format!("{g:.0}G"),
+        g => format!("{:.1}T", g / 1024.0),
+    }
+}
+
+/// Bytes per second as 0K, 778K, 1.2M, 35M.
+fn format_speed(bps: f32) -> String {
+    let k = bps / 1024.0;
+    match k {
+        k if k < 1000.0 => format!("{k:.0}K"),
+        k if k < 10.0 * 1024.0 => format!("{:.1}M", k / 1024.0),
+        k => format!("{:.0}M", k / 1024.0),
+    }
+}
+
+/// One column or outline: its label and, if there is a reading, the value and colour.
+#[derive(Debug, PartialEq)]
+struct Cell {
+    label: &'static str,
+    value: Option<(String, COLORREF)>,
+}
+
+/// What to draw for the ticked readings. A ticked reading this PC doesn't have (no GPU,
+/// no battery) is left out, except the CPU temperature, which shows "--" so the widget
+/// never ends up empty. Without LHM there is a single "LHM" cell.
+fn cells(shown: u32, state: Option<Readings>) -> Vec<Cell> {
+    let Some(r) = state else {
+        return vec![Cell { label: "LHM", value: None }];
+    };
+    let ticked: Vec<Metric> = Metric::ALL.into_iter().filter(|m| shown & m.bit() != 0).collect();
+    let mut out: Vec<Cell> = ticked
+        .iter()
+        .filter_map(|&m| match m.reading(&r) {
+            Some(v) => Some(Cell { label: m.label(), value: Some(m.display(v, &r)) }),
+            None if m == Metric::CpuTemp => Some(Cell { label: m.label(), value: None }),
+            None => None,
+        })
+        .collect();
+    if out.is_empty() {
+        let first = ticked.first().copied().unwrap_or(Metric::CpuTemp);
+        out.push(Cell { label: first.label(), value: None });
+    }
+    out
+}
+
 // ---------- position persistence ----------
 
 fn settings_dir() -> Option<std::path::PathBuf> {
@@ -111,16 +288,18 @@ struct Settings {
     y: i32,
     topmost: bool,
     style: Style,
+    shown: u32,
 }
 
-/// `x y topmost style`; older files may stop after `x y` or `x y topmost`.
+/// `x y topmost style shown`; older files may stop earlier.
 fn parse_settings(text: &str) -> Option<Settings> {
     let mut it = text.split_whitespace();
     let x = it.next()?.parse().ok()?;
     let y = it.next()?.parse().ok()?;
     let topmost = it.next().map(|v| v != "0").unwrap_or(true);
     let style = Style::from_id(it.next().and_then(|v| v.parse().ok()).unwrap_or(0));
-    Some(Settings { x, y, topmost, style })
+    let shown = it.next().and_then(|v| v.parse().ok()).filter(|&b| b != 0).unwrap_or(DEFAULT_SHOWN);
+    Some(Settings { x, y, topmost, style, shown })
 }
 
 fn load_settings() -> Option<Settings> {
@@ -137,7 +316,7 @@ fn save_settings(hwnd: HWND) {
             let _ = std::fs::create_dir_all(dir);
         }
         let top = TOPMOST.load(Ordering::Relaxed) as u8;
-        let _ = std::fs::write(path, format!("{} {} {} {}", r.left, r.top, top, style().id()));
+        let _ = std::fs::write(path, format!("{} {} {} {} {}", r.left, r.top, top, style().id(), shown()));
     }
 }
 
@@ -243,10 +422,14 @@ enum Style {
     Oval,
     Flame,
     Heart,
+    Skunk,
+    Rounded,
 }
 
 impl Style {
-    const ALL: [Style; 5] = [Style::Row, Style::Cat, Style::Oval, Style::Flame, Style::Heart];
+    /// Saved by position, so new shapes go at the end.
+    const ALL: [Style; 7] =
+        [Style::Row, Style::Cat, Style::Oval, Style::Flame, Style::Heart, Style::Skunk, Style::Rounded];
 
     /// Saved in pos.txt as this number; 1 = Cat keeps the earlier on/off cat flag working.
     fn id(self) -> u8 {
@@ -264,6 +447,8 @@ impl Style {
             Style::Oval => w!("Oval"),
             Style::Flame => w!("Flame"),
             Style::Heart => w!("Heart"),
+            Style::Skunk => w!("Skunk"),
+            Style::Rounded => w!("Rounded rectangle"),
         }
     }
 
@@ -274,6 +459,8 @@ impl Style {
             Style::Oval => Some(&OVAL),
             Style::Flame => Some(&FLAME),
             Style::Heart => Some(&HEART),
+            Style::Skunk => Some(&SKUNK),
+            Style::Rounded => Some(&ROUNDED),
         }
     }
 }
@@ -291,9 +478,9 @@ struct Outline {
     bbox: (i32, i32, i32, i32),
     /// Size of one outline in 96-DPI pixels (same aspect ratio as `bbox`).
     size: (i32, i32),
-    /// Label and value bands, in percent of the height.
-    label: (i32, i32),
-    value: (i32, i32),
+    /// Where the label and value go: left, top, right, bottom in percent of the cell.
+    label: (i32, i32, i32, i32),
+    value: (i32, i32, i32, i32),
 }
 
 /// The cat head from the kat* app icons (appicon.svg, 1024 viewBox).
@@ -314,8 +501,8 @@ const CAT: Outline = Outline {
     bbox: (208, 196, 608, 650),
     size: (40, 43),
     // Label at the top of the head, just under the dip between the ears (y 300).
-    label: (16, 38),
-    value: (42, 84),
+    label: (0, 16, 100, 38),
+    value: (0, 42, 100, 84),
 };
 
 /// An ellipse from four Béziers (control points at 0.55 of the radii).
@@ -329,8 +516,8 @@ const OVAL: Outline = Outline {
     ],
     bbox: (0, 0, 100, 64),
     size: (52, 33),
-    label: (12, 42),
-    value: (40, 86),
+    label: (0, 12, 100, 42),
+    value: (0, 40, 100, 86),
 };
 
 /// A flame: round base, a flicker on the left, the tip leaning right.
@@ -347,8 +534,8 @@ const FLAME: Outline = Outline {
     ],
     bbox: (0, 0, 100, 130),
     size: (40, 52),
-    label: (44, 62),
-    value: (62, 90),
+    label: (0, 44, 100, 62),
+    value: (0, 62, 100, 90),
 };
 
 /// A heart: two lobes on top, point at the bottom.
@@ -364,8 +551,77 @@ const HEART: Outline = Outline {
     ],
     bbox: (0, 0, 100, 90),
     size: (46, 41),
-    label: (18, 40),
-    value: (37, 64),
+    label: (0, 18, 100, 40),
+    value: (0, 37, 100, 64),
+};
+
+/// A rectangle with quarter-circle corners (radius 16 of 100).
+const ROUNDED: Outline = Outline {
+    start: (16, 0),
+    segs: &[
+        Seg::Line(84, 0),
+        Seg::Bez([(93, 0), (100, 7), (100, 16)]),
+        Seg::Line(100, 48),
+        Seg::Bez([(100, 57), (93, 64), (84, 64)]),
+        Seg::Line(16, 64),
+        Seg::Bez([(7, 64), (0, 57), (0, 48)]),
+        Seg::Line(0, 16),
+        Seg::Bez([(0, 7), (7, 0), (16, 0)]),
+    ],
+    bbox: (0, 0, 100, 64),
+    size: (52, 33),
+    label: (0, 8, 100, 42),
+    value: (0, 40, 100, 90),
+};
+
+/// A skunk walking left, traced from a line drawing: pointed snout, small round ear,
+/// long arched back, four legs, and a tall bushy tail that curls over to the right with
+/// the tip hanging down. The label sits in the tail plume, the value in the body.
+const SKUNK: Outline = Outline {
+    start: (55, 428), // nose
+    segs: &[
+        Seg::Bez([(60, 400), (90, 360), (130, 335)]),
+        Seg::Bez([(128, 318), (145, 310), (158, 318)]),
+        Seg::Bez([(170, 324), (172, 334), (168, 342)]),
+        Seg::Bez([(230, 318), (320, 300), (420, 288)]),
+        Seg::Bez([(480, 282), (540, 288), (580, 305)]),
+        Seg::Bez([(565, 270), (548, 210), (552, 160)]),
+        Seg::Bez([(556, 120), (580, 90), (610, 72)]),
+        Seg::Bez([(650, 50), (720, 44), (770, 70)]),
+        Seg::Bez([(810, 92), (828, 140), (822, 190)]),
+        Seg::Bez([(820, 215), (822, 235), (826, 252)]),
+        Seg::Bez([(800, 240), (770, 225), (745, 205)]),
+        Seg::Bez([(725, 190), (705, 180), (690, 185)]),
+        Seg::Bez([(672, 192), (662, 215), (668, 240)]),
+        Seg::Bez([(672, 265), (700, 285), (712, 300)]),
+        Seg::Bez([(712, 330), (690, 360), (645, 395)]),
+        Seg::Bez([(655, 440), (655, 500), (650, 540)]),
+        Seg::Bez([(648, 570), (640, 590), (630, 600)]),
+        Seg::Bez([(640, 610), (640, 625), (625, 628)]),
+        Seg::Line(580, 628),
+        Seg::Bez([(575, 620), (585, 610), (598, 605)]),
+        Seg::Bez([(600, 580), (600, 560), (590, 545)]),
+        Seg::Bez([(560, 560), (520, 575), (505, 590)]),
+        Seg::Bez([(495, 600), (485, 605), (470, 610)]),
+        Seg::Line(435, 612),
+        Seg::Bez([(432, 600), (445, 595), (455, 592)]),
+        Seg::Bez([(470, 575), (480, 560), (470, 530)]),
+        Seg::Bez([(420, 535), (330, 535), (300, 530)]),
+        Seg::Bez([(305, 565), (320, 600), (330, 618)]),
+        Seg::Line(285, 620),
+        Seg::Bez([(282, 610), (288, 604), (295, 602)]),
+        Seg::Bez([(290, 580), (270, 560), (255, 545)]),
+        Seg::Bez([(240, 565), (220, 590), (215, 600)]),
+        Seg::Line(175, 602),
+        Seg::Bez([(172, 595), (180, 588), (190, 585)]),
+        Seg::Bez([(200, 560), (210, 520), (205, 495)]),
+        Seg::Bez([(170, 470), (130, 455), (95, 450)]),
+        Seg::Bez([(75, 448), (58, 440), (55, 428)]),
+    ],
+    bbox: (55, 44, 773, 584),
+    size: (80, 60),
+    label: (66, 6, 94, 26),
+    value: (20, 50, 70, 80),
 };
 
 /// Maps a point of `o`'s path into `cell`, touching its edges (inclusive).
@@ -400,14 +656,6 @@ unsafe fn trace_shape(dc: HDC, o: &Outline, cell: &RECT) {
     }
 }
 
-/// One outline per sensor: CPU, plus GPU if present. With no data from LHM there is one.
-fn shape_count(state: Option<Temps>) -> i32 {
-    match state {
-        Some(Temps { gpu: Some(_), .. }) => 2,
-        _ => 1,
-    }
-}
-
 /// Cells for `n` outlines side by side, in client coordinates, at `dpi`.
 fn shape_cells(o: &Outline, n: i32, dpi: i32) -> Vec<RECT> {
     let (w, h, gap) = (o.size.0 * dpi / 96, o.size.1 * dpi / 96, SHAPE_GAP * dpi / 96);
@@ -419,19 +667,19 @@ fn shape_cells(o: &Outline, n: i32, dpi: i32) -> Vec<RECT> {
         .collect()
 }
 
-/// Window size for the style and readings.
-fn window_size(style: Style, state: Option<Temps>, dpi: i32) -> (i32, i32) {
-    if let Some(o) = style.outline() {
-        let n = shape_count(state);
-        ((n * o.size.0 + (n - 1) * SHAPE_GAP) * dpi / 96, o.size.1 * dpi / 96)
-    } else {
-        let gpu_shown = match state {
-            Some(Temps { gpu, .. }) => gpu.is_some(),
-            None => true, // "LHM: no data" needs the full width.
-        };
-        let w = if gpu_shown { BASE_W } else { BASE_W_CPU_ONLY };
-        (w * dpi / 96, BASE_H * dpi / 96)
-    }
+/// Window size for the style and the number of cells.
+fn window_size(style: Style, n: i32, dpi: i32) -> (i32, i32) {
+    let (w, h) = match style.outline() {
+        Some(o) => (n * o.size.0 + (n - 1) * SHAPE_GAP, o.size.1),
+        None => (2 * ROW_PAD + n * ROW_COL_W + (n - 1) * ROW_GAP, ROW_H),
+    };
+    (w * dpi / 96, h * dpi / 96)
+}
+
+/// How many columns the row needs: "LHM: no data" takes two.
+fn cell_count(style: Style, cells: &[Cell], connected: bool) -> i32 {
+    let n = cells.len() as i32;
+    if style.outline().is_none() && !connected { n.max(2) } else { n }
 }
 
 /// Windows 11 draws a thin border and rounded corners around the window rectangle,
@@ -457,7 +705,7 @@ fn set_frame(hwnd: HWND, framed: bool) {
 }
 
 /// Cuts the window to the outlines, or removes the cut for the plain row.
-fn apply_shape(hwnd: HWND, style: Style, state: Option<Temps>) {
+fn apply_shape(hwnd: HWND, style: Style, n: i32) {
     set_frame(hwnd, style.outline().is_none());
     unsafe {
         let Some(o) = style.outline() else {
@@ -466,7 +714,7 @@ fn apply_shape(hwnd: HWND, style: Style, state: Option<Temps>) {
         };
         let dc = GetDC(Some(hwnd));
         let _ = BeginPath(dc);
-        for cell in shape_cells(o, shape_count(state), dpi_of(hwnd)) {
+        for cell in shape_cells(o, n, dpi_of(hwnd)) {
             trace_shape(dc, o, &cell);
         }
         let _ = EndPath(dc);
@@ -547,7 +795,7 @@ unsafe fn paint(hwnd: HWND) {
     }
 }
 
-/// One outline per sensor, label and temperature inside it.
+/// One outline per reading, label and value inside it.
 unsafe fn paint_shapes(hwnd: HWND, mem: HDC, client: &RECT, o: &Outline) {
     unsafe {
         let bg = CreateSolidBrush(SHAPE_BG);
@@ -555,17 +803,7 @@ unsafe fn paint_shapes(hwnd: HWND, mem: HDC, client: &RECT, o: &Outline) {
         let _ = DeleteObject(bg.into());
         SetBkMode(mem, TRANSPARENT);
 
-        let state = TEMPS.get().and_then(|t| *t.lock().unwrap());
-        let cells: Vec<(&str, Option<f32>, Thresholds)> = match state {
-            None => vec![("LHM", None, CPU_LIMITS)],
-            Some(Temps { cpu, gpu }) => {
-                let mut v = vec![("CPU", cpu, CPU_LIMITS)];
-                if gpu.is_some() {
-                    v.push(("GPU", gpu, GPU_LIMITS));
-                }
-                v
-            }
-        };
+        let cells = cells(shown(), readings());
 
         let pen = CreatePen(PS_SOLID, scale(hwnd, SHAPE_PEN), SHAPE_STROKE);
         let old_pen = SelectObject(mem, pen.into());
@@ -574,21 +812,24 @@ unsafe fn paint_shapes(hwnd: HWND, mem: HDC, client: &RECT, o: &Outline) {
         let old_font = SelectObject(mem, label_font.into());
 
         let rects = shape_cells(o, cells.len() as i32, dpi_of(hwnd));
-        for ((label, val, limits), cell) in cells.into_iter().zip(rects) {
+        for (c, cell) in cells.into_iter().zip(rects) {
             let _ = BeginPath(mem);
             trace_shape(mem, o, &cell);
             let _ = EndPath(mem);
             let _ = StrokePath(mem);
 
-            let h = cell.bottom - cell.top;
-            let band = |a: i32, b: i32| RECT { top: cell.top + h * a / 100, bottom: cell.top + h * b / 100, ..cell };
+            let (w, h) = (cell.right - cell.left, cell.bottom - cell.top);
+            let band = |(l, t, r, b): (i32, i32, i32, i32)| RECT {
+                left: cell.left + w * l / 100,
+                top: cell.top + h * t / 100,
+                right: cell.left + w * r / 100,
+                bottom: cell.top + h * b / 100,
+            };
             SelectObject(mem, label_font.into());
-            draw_text(mem, label, &band(o.label.0, o.label.1), FG_DIM, DT_CENTER);
+            draw_text(mem, c.label, &band(o.label), FG_DIM, DT_CENTER);
             SelectObject(mem, value_font.into());
-            match val {
-                Some(t) => draw_text(mem, &format!("{:.0}°C", t), &band(o.value.0, o.value.1), temp_color(t, limits), DT_CENTER),
-                None => draw_text(mem, "--", &band(o.value.0, o.value.1), FG_DIM, DT_CENTER),
-            }
+            let (text, color) = c.value.unwrap_or_else(|| ("--".into(), FG_DIM));
+            draw_text(mem, &text, &band(o.value), color, DT_CENTER);
         }
 
         SelectObject(mem, old_font);
@@ -599,7 +840,7 @@ unsafe fn paint_shapes(hwnd: HWND, mem: HDC, client: &RECT, o: &Outline) {
     }
 }
 
-/// Default mode: a single row, CPU and GPU side by side.
+/// Default mode: a single row, the readings side by side.
 unsafe fn paint_row(hwnd: HWND, mem: HDC, client: &RECT) {
     unsafe {
         let (w, h) = (client.right, client.bottom);
@@ -612,34 +853,25 @@ unsafe fn paint_row(hwnd: HWND, mem: HDC, client: &RECT) {
         let value_font = make_font(hwnd, 15, true);
         let old_font = SelectObject(mem, label_font.into());
 
-        let pad = scale(hwnd, 8);
-        let gap = scale(hwnd, 10);
-        let state = TEMPS.get().and_then(|t| *t.lock().unwrap());
+        let pad = scale(hwnd, ROW_PAD);
+        let gap = scale(hwnd, ROW_GAP);
+        let state = readings();
 
-        match state {
-            None => {
-                draw_text(mem, "LHM: no data", client, FG_DIM, DT_CENTER);
-            }
-            Some(Temps { cpu, gpu }) => {
-                // One row, one column per sensor, so it fits in a title bar.
-                // Hide the GPU column when there is no GPU temperature (e.g. integrated graphics).
-                let mut cols = vec![("CPU", cpu, CPU_LIMITS)];
-                if gpu.is_some() {
-                    cols.push(("GPU", gpu, GPU_LIMITS));
-                }
-                let n = cols.len() as i32;
-                let col_w = (w - 2 * pad - gap * (n - 1)) / n;
-                for (i, (label, val, limits)) in cols.into_iter().enumerate() {
-                    let left = pad + i as i32 * (col_w + gap);
-                    let cell = RECT { left, top: 0, right: left + col_w, bottom: h };
-                    SelectObject(mem, label_font.into());
-                    draw_text(mem, label, &cell, FG_DIM, DT_LEFT);
-                    SelectObject(mem, value_font.into());
-                    match val {
-                        Some(t) => draw_text(mem, &format!("{:.0}°C", t), &cell, temp_color(t, limits), DT_RIGHT),
-                        None => draw_text(mem, "--", &cell, FG_DIM, DT_RIGHT),
-                    }
-                }
+        if state.is_none() {
+            draw_text(mem, "LHM: no data", client, FG_DIM, DT_CENTER);
+        } else {
+            // One row, one column per reading, so it fits in a title bar.
+            let cols = cells(shown(), state);
+            let n = cols.len() as i32;
+            let col_w = (w - 2 * pad - gap * (n - 1)) / n;
+            for (i, c) in cols.into_iter().enumerate() {
+                let left = pad + i as i32 * (col_w + gap);
+                let cell = RECT { left, top: 0, right: left + col_w, bottom: h };
+                SelectObject(mem, label_font.into());
+                draw_text(mem, c.label, &cell, FG_DIM, DT_LEFT);
+                SelectObject(mem, value_font.into());
+                let (text, color) = c.value.unwrap_or_else(|| ("--".into(), FG_DIM));
+                draw_text(mem, &text, &cell, color, DT_RIGHT);
             }
         }
 
@@ -649,21 +881,29 @@ unsafe fn paint_row(hwnd: HWND, mem: HDC, client: &RECT) {
     }
 }
 
-/// Sizes the window for the current style and readings (e.g. narrower or one outline when
-/// there is no GPU), keeping the top-left corner in place, and rebuilds the window shape
+/// Sizes the window for the current style and readings (e.g. one column or outline fewer
+/// when there is no GPU), keeping the top-left corner in place, and rebuilds the window shape
 /// when the size or mode changed.
 fn fit_size(hwnd: HWND) {
-    let state = TEMPS.get().and_then(|t| *t.lock().unwrap());
+    let state = readings();
     let style = style();
-    let (w, h) = window_size(style, state, dpi_of(hwnd));
+    let n = cell_count(style, &cells(shown(), state), state.is_some());
+    let (w, h) = window_size(style, n, dpi_of(hwnd));
     let mut r = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && (r.right - r.left != w || r.bottom - r.top != h) {
-        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-        let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, flags) };
+        // Grow to the right, but slide left rather than run off the screen.
+        let mut x = r.left;
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool() && x + w > info.rcWork.right {
+            x = (info.rcWork.right - w).max(info.rcWork.left);
+        }
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(hwnd, None, x, r.top, w, h, flags) };
     }
     let mut last = LAST_SHAPE.lock().unwrap();
     if *last != Some((w, h, style)) {
-        apply_shape(hwnd, style, state);
+        apply_shape(hwnd, style, n);
         *last = Some((w, h, style));
     }
 }
@@ -678,6 +918,14 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
         let _ = AppendMenuW(menu, MF_STRING, CMD_LOCATE_LHM, w!("Locate LibreHardwareMonitor..."));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, top_flags, CMD_TOPMOST, w!("Always on top"));
+        if let Ok(show) = CreatePopupMenu() {
+            let ticked = shown();
+            for m in Metric::ALL {
+                let flags = if ticked & m.bit() != 0 { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(show, flags, CMD_SHOW + m.index(), m.menu_name());
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, show.0 as usize, w!("Show"));
+        }
         if let Ok(shapes) = CreatePopupMenu() {
             let current = style();
             for s in Style::ALL {
@@ -707,6 +955,16 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
                 fit_size(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 save_settings(hwnd);
+            }
+            c if (CMD_SHOW..CMD_SHOW + Metric::ALL.len()).contains(&c) => {
+                // Unticking the last reading is ignored, so the widget never goes blank.
+                let now = shown() ^ Metric::ALL[c - CMD_SHOW].bit();
+                if now != 0 {
+                    SHOWN.store(now, Ordering::Relaxed);
+                    fit_size(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    save_settings(hwnd);
+                }
             }
             CMD_START_LHM => start_lhm(hwnd),
             CMD_LOCATE_LHM => {
@@ -782,7 +1040,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 }
 
 fn main() -> windows::core::Result<()> {
-    let shared: Shared = Arc::new(Mutex::new(Some(Temps::default())));
+    let shared: Shared = Arc::new(Mutex::new(Some(Readings::default())));
     let _ = TEMPS.set(shared.clone());
     // Optional first argument: LHM web server port (default 8085).
     let port = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(8085);
@@ -807,9 +1065,10 @@ fn main() -> windows::core::Result<()> {
         let saved = load_settings();
         if let Some(s) = &saved {
             STYLE.store(s.style.id(), Ordering::Relaxed);
+            SHOWN.store(s.shown, Ordering::Relaxed);
         }
         let dpi = GetDpiForSystem().max(96) as i32;
-        let (w, h) = window_size(style(), None, dpi);
+        let (w, h) = window_size(style(), 2, dpi);
 
         let (x, y) = match saved {
             Some(s) if point_on_screen(s.x + 10, s.y + 10) => {
@@ -897,15 +1156,32 @@ mod tests {
         assert_ne!(temp_color(65.0, CPU_LIMITS), WARM);
     }
 
+    fn readings() -> Readings {
+        Readings {
+            cpu_temp: Some(54.0),
+            cpu_load: Some(8.5),
+            mem_used: Some(77.3),
+            disk_free: Some(34.0),
+            disk_used: Some(93.4),
+            disk_temp: Some(43.0),
+            battery: Some(30.1),
+            net_down: Some(796_949.0),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn settings_parse_old_and_new_formats() {
-        let row = Settings { x: 10, y: 20, topmost: true, style: Style::Row };
+        let row = Settings { x: 10, y: 20, topmost: true, style: Style::Row, shown: DEFAULT_SHOWN };
         assert_eq!(parse_settings("10 20"), Some(row));
         assert_eq!(parse_settings("10 20 0"), Some(Settings { topmost: false, ..row }));
         // "1" was the old cat on/off flag; it still means Cat.
         assert_eq!(parse_settings("-5 20 1 1"), Some(Settings { x: -5, style: Style::Cat, ..row }));
         assert_eq!(parse_settings("10 20 1 3"), Some(Settings { style: Style::Flame, ..row }));
         assert_eq!(parse_settings("10 20 1 99"), Some(row));
+        assert_eq!(parse_settings("10 20 1 0 5"), Some(Settings { shown: 5, ..row }));
+        // An empty selection falls back to the default.
+        assert_eq!(parse_settings("10 20 1 0 0"), Some(row));
         assert_eq!(parse_settings("junk"), None);
     }
 
@@ -918,29 +1194,71 @@ mod tests {
     }
 
     #[test]
+    fn metric_bits_are_stable() {
+        // Saved in pos.txt: CPU and GPU temperature must stay the two lowest bits.
+        assert_eq!(Metric::CpuTemp.bit() | Metric::GpuTemp.bit(), DEFAULT_SHOWN);
+        assert_eq!(Metric::NetDown.bit(), 1 << 8);
+    }
+
+    #[test]
+    fn cells_follow_the_ticks_and_skip_missing_readings() {
+        let r = readings();
+        let labels = |shown, state| cells(shown, state).iter().map(|c| c.label).collect::<Vec<_>>();
+        // No GPU on this PC: the GPU column is left out, CPU stays.
+        assert_eq!(labels(DEFAULT_SHOWN, Some(r)), ["CPU"]);
+        let all = (1 << Metric::ALL.len()) - 1;
+        assert_eq!(labels(all, Some(r)), ["CPU", "LOAD", "RAM", "FREE", "DISK", "BAT", "NET"]);
+        // CPU temperature shows "--" without a reading; others disappear.
+        let empty = Readings::default();
+        assert_eq!(cells(DEFAULT_SHOWN, Some(empty)), [Cell { label: "CPU", value: None }]);
+        // Only missing readings ticked: still one cell, never an empty widget.
+        assert_eq!(labels(Metric::GpuLoad.bit(), Some(empty)), ["GPU%"]);
+        assert_eq!(labels(all, None), ["LHM"]);
+    }
+
+    #[test]
+    fn values_are_short_and_coloured() {
+        let r = readings();
+        let show = |m: Metric| m.display(m.reading(&r).unwrap(), &r);
+        assert_eq!(show(Metric::CpuTemp).0, "54°C");
+        assert_eq!(show(Metric::CpuLoad), ("8%".into(), OK));
+        assert_eq!(show(Metric::DiskFree).0, "34G");
+        // 93% full disk is past amber.
+        assert_ne!(show(Metric::DiskFree).1, OK);
+        assert_eq!(show(Metric::NetDown), ("778K".into(), FG_PLAIN));
+        assert_eq!(Metric::Battery.display(80.0, &r).1, OK);
+        assert_eq!(Metric::Battery.display(20.0, &r).1, WARM);
+        assert_eq!(Metric::Battery.display(5.0, &r).1, HOT);
+        assert_eq!(format_gb(3.42), "3.4G");
+        assert_eq!(format_gb(2048.0), "2.0T");
+        assert_eq!(format_speed(0.0), "0K");
+        assert_eq!(format_speed(5.5 * 1024.0 * 1024.0), "5.5M");
+        assert_eq!(format_speed(35.0 * 1024.0 * 1024.0), "35M");
+    }
+
+    #[test]
     fn window_sizes() {
-        let both = Some(Temps { cpu: Some(50.0), gpu: Some(50.0) });
-        let cpu = Some(Temps { cpu: Some(50.0), gpu: None });
-        assert_eq!(window_size(Style::Row, both, 96), (BASE_W, BASE_H));
-        assert_eq!(window_size(Style::Row, cpu, 96), (BASE_W_CPU_ONLY, BASE_H));
-        assert_eq!(window_size(Style::Row, None, 96), (BASE_W, BASE_H));
+        assert_eq!(window_size(Style::Row, 2, 96), (2 * ROW_PAD + 2 * ROW_COL_W + ROW_GAP, ROW_H));
+        assert_eq!(window_size(Style::Row, 1, 96), (2 * ROW_PAD + ROW_COL_W, ROW_H));
         for style in &Style::ALL[1..] {
             let (w, h) = style.outline().unwrap().size;
-            assert_eq!(window_size(*style, both, 96), (2 * w + SHAPE_GAP, h));
-            assert_eq!(window_size(*style, cpu, 96), (w, h));
-            assert_eq!(window_size(*style, None, 96), (w, h));
-            assert_eq!(window_size(*style, both, 192), (2 * (2 * w + SHAPE_GAP), 2 * h));
+            assert_eq!(window_size(*style, 2, 96), (2 * w + SHAPE_GAP, h));
+            assert_eq!(window_size(*style, 1, 96), (w, h));
+            assert_eq!(window_size(*style, 2, 192), (2 * (2 * w + SHAPE_GAP), 2 * h));
         }
+        // "LHM: no data" needs two row columns, but a single shape.
+        let lhm = cells(DEFAULT_SHOWN, None);
+        assert_eq!(cell_count(Style::Row, &lhm, false), 2);
+        assert_eq!(cell_count(Style::Cat, &lhm, false), 1);
     }
 
     #[test]
     fn cells_line_up_with_window() {
-        let both = Some(Temps { cpu: Some(1.0), gpu: Some(1.0) });
         for style in &Style::ALL[1..] {
-            let cells = shape_cells(style.outline().unwrap(), 2, 96);
-            let (w, h) = window_size(*style, both, 96);
+            let cells = shape_cells(style.outline().unwrap(), 3, 96);
+            let (w, h) = window_size(*style, 3, 96);
             assert_eq!(cells[0].left, 0);
-            assert_eq!(cells[1].right, w);
+            assert_eq!(cells[2].right, w);
             assert_eq!(cells[1].left - cells[0].right, SHAPE_GAP);
             assert!(cells.iter().all(|c| c.top == 0 && c.bottom == h));
         }
@@ -952,7 +1270,7 @@ mod tests {
             let o = style.outline().unwrap();
             let (x0, y0, bw, bh) = o.bbox;
             // Aspect ratio of the cell matches the path to within a pixel.
-            assert!((o.size.1 * bw - o.size.0 * bh).abs() <= bw, "{style:?} ratio");
+            assert!((o.size.1 * bw - o.size.0 * bh).abs() <= bw.max(bh), "{style:?} ratio");
             // Every point stays inside the bounding box, and the path ends where it starts.
             let mut pts = vec![o.start];
             for seg in o.segs {
@@ -966,8 +1284,11 @@ mod tests {
             // The box is tight: something touches each edge.
             assert!(pts.iter().any(|p| p.0 == x0) && pts.iter().any(|p| p.0 == x0 + bw));
             assert!(pts.iter().any(|p| p.1 == y0) && pts.iter().any(|p| p.1 == y0 + bh));
-            // Text bands sit in order inside the shape.
-            assert!(0 <= o.label.0 && o.label.0 < o.label.1 && o.value.0 < o.value.1 && o.value.1 <= 100);
+            // Text boxes are inside the cell and the label sits above the value.
+            for (l, t, r, b) in [o.label, o.value] {
+                assert!(0 <= l && l < r && r <= 100 && 0 <= t && t < b && b <= 100, "{style:?} bands");
+            }
+            assert!(o.label.1 < o.value.1, "{style:?} label above value");
         }
     }
 

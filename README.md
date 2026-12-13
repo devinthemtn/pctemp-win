@@ -2,9 +2,9 @@
 
 <img src="assets/pctemp.png" width="96" alt="PC Temp icon">
 
-A tiny borderless Windows widget that shows CPU and GPU temperatures.
+A tiny borderless Windows widget that shows CPU and GPU temperatures, and optionally load, memory, disk, battery and network readings.
 
-Temperatures come from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (LHM) through its built-in web server (`http://localhost:8085/data.json`), so the widget doesn't need admin rights or drivers. (LHM 0.9.6 no longer has a WMI provider.)
+Readings come from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (LHM) through its built-in web server (`http://localhost:8085/data.json`), so the widget doesn't need admin rights or drivers. (LHM 0.9.6 no longer has a WMI provider.)
 
 ## Setup (Windows)
 
@@ -15,12 +15,26 @@ Temperatures come from [LibreHardwareMonitor](https://github.com/LibreHardwareMo
 
 ## Using it
 
-- It's a single row, small enough to sit on a window's title bar: 150 × 26 px with CPU and GPU, or 80 × 26 px when there's no GPU temperature (scaled with your display).
+- By default it's a single row small enough to sit on a window's title bar: 26 px high, 78 px wide per reading plus 8 px between (CPU and GPU: 164 px), scaled with your display. When it grows it slides left rather than run off the screen.
 - **Drag** anywhere on it to move it. The position is saved in `%APPDATA%\PcTemp\pos.txt`.
-- **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top*, *Shape* and *Exit*.
+- **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top*, *Show*, *Shape* and *Exit*.
   *Start* runs LHM as administrator (you'll get a UAC prompt). It looks for `LibreHardwareMonitor.exe` in the saved location, next to `pctemp.exe`, under Program Files / `%LOCALAPPDATA%\Programs`, and in winget's package folder; if it can't find it, it asks you once and remembers the choice in `%APPDATA%\PcTemp\lhm.txt`.
-- **Shape** swaps the row for one outline per sensor, with the label and temperature inside: *Cat* (the head from the kat* app icons), *Oval*, *Flame* or *Heart*. The window is cut to the outlines with no frame, so only the shapes show, side by side, and there's a single one when there's no GPU. *Single row* goes back to the default. The choice is saved with the position.
-- Colours fade gradually: green, then amber, then red. GPUs throttle sooner than CPUs, so the GPU has lower thresholds:
+- **Show** picks the readings, any mix at once (CPU and GPU temperature by default):
+
+  | Menu item | Label | Shows | Colour |
+  |---|---|---|---|
+  | CPU / GPU temperature | CPU / GPU | °C | see below |
+  | CPU load | LOAD | % busy | green, amber at 75%, red at 95% |
+  | GPU load | GPU% | % busy (D3D 3D on Intel integrated graphics) | same as LOAD |
+  | Memory used | RAM | % in use | amber at 85%, red at 95% |
+  | Disk free space | FREE | GB (or TB) free on the first drive LHM lists | by how full the drive is, like RAM |
+  | Disk temperature | DISK | °C | amber at 55 °C, red at 70 °C |
+  | Battery charge | BAT | % | amber at 20%, red at 10% |
+  | Network download | NET | K/M bytes per second, busiest adapter | plain |
+
+  A reading your PC doesn't have (no GPU, no battery) is skipped, and the last ticked reading can't be unticked.
+- **Shape** swaps the row for one outline per reading, with the label and value inside: *Cat* (the head from the kat* app icons), *Oval*, *Flame*, *Heart*, *Skunk* or *Rounded rectangle*. The window is cut to the outlines with no frame, so only the shapes show, side by side. *Single row* goes back to the default.
+- Temperature colours fade gradually: green, then amber, then red. GPUs throttle sooner than CPUs, so the GPU has lower thresholds:
 
   | | Green up to | Full amber at | Full red at |
   |---|---|---|---|
