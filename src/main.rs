@@ -562,8 +562,8 @@ const HEART: Outline = Outline {
 };
 
 /// A skunk walking left, traced from a line drawing: pointed snout, small round ear,
-/// long arched back, four legs, and a tall bushy tail that curls over to the right with
-/// the tip hanging down. The label sits in the tail plume, the value in the body.
+/// long arched back, four legs, and a short, fluffy tail that curls over to the right.
+/// The label sits in the tail plume, the value in the body.
 const SKUNK: Outline = Outline {
     start: (55, 428), // nose
     segs: &[
@@ -572,16 +572,21 @@ const SKUNK: Outline = Outline {
         Seg::Bez([(170, 324), (172, 334), (168, 342)]),
         Seg::Bez([(230, 318), (320, 300), (420, 288)]),
         Seg::Bez([(480, 282), (540, 288), (580, 305)]),
-        Seg::Bez([(565, 270), (548, 210), (552, 160)]),
-        Seg::Bez([(556, 120), (580, 90), (610, 72)]),
-        Seg::Bez([(650, 50), (720, 44), (770, 70)]),
-        Seg::Bez([(810, 92), (828, 140), (822, 190)]),
-        Seg::Bez([(820, 215), (822, 235), (826, 252)]),
-        Seg::Bez([(800, 240), (770, 225), (745, 205)]),
-        Seg::Bez([(725, 190), (705, 180), (690, 185)]),
-        Seg::Bez([(672, 192), (662, 215), (668, 240)]),
-        Seg::Bez([(672, 265), (700, 285), (712, 300)]),
-        Seg::Bez([(712, 330), (690, 360), (645, 395)]),
+        Seg::Bez([(552, 296), (536, 282), (538, 266)]),
+        Seg::Bez([(522, 256), (518, 238), (526, 224)]),
+        Seg::Bez([(514, 210), (518, 190), (534, 182)]),
+        Seg::Bez([(542, 164), (570, 152), (598, 152)]),
+        Seg::Bez([(612, 138), (636, 132), (652, 138)]),
+        Seg::Bez([(664, 126), (690, 122), (708, 130)]),
+        Seg::Bez([(724, 122), (752, 124), (766, 136)]),
+        Seg::Bez([(782, 132), (796, 140), (800, 152)]),
+        Seg::Bez([(818, 150), (834, 162), (834, 178)]),
+        Seg::Bez([(850, 186), (858, 206), (848, 222)]),
+        Seg::Bez([(858, 236), (856, 256), (848, 271)]),
+        Seg::Bez([(824, 268), (794, 258), (768, 250)]),
+        Seg::Bez([(748, 244), (726, 244), (714, 254)]),
+        Seg::Bez([(704, 264), (710, 288), (721, 302)]),
+        Seg::Bez([(716, 335), (690, 360), (645, 395)]),
         Seg::Bez([(655, 440), (655, 500), (650, 540)]),
         Seg::Bez([(648, 570), (640, 590), (630, 600)]),
         Seg::Bez([(640, 610), (640, 625), (625, 628)]),
@@ -605,10 +610,10 @@ const SKUNK: Outline = Outline {
         Seg::Bez([(170, 470), (130, 455), (95, 450)]),
         Seg::Bez([(75, 448), (58, 440), (55, 428)]),
     ],
-    bbox: (55, 44, 773, 584),
-    size: (80, 60),
-    label: (66, 6, 94, 26),
-    value: (20, 50, 70, 80),
+    bbox: (55, 122, 803, 506),
+    size: (80, 50),
+    label: (62, 6, 96, 30),
+    value: (20, 42, 70, 76),
 };
 
 /// Maps a point of `o`'s path into `cell`, touching its edges (inclusive).
