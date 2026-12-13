@@ -22,6 +22,10 @@ const ROW_COL_W: i32 = 70;
 const ROW_PAD: i32 = 8;
 const ROW_GAP: i32 = 8;
 const ROW_H: i32 = 26;
+/// Corner radius of the Rounded style (96-DPI pixels). Windows' own small rounding is about 4.
+const ROUND_ROW_R: i32 = 11;
+/// Drawn round the Rounded style, close to the border Windows 11 gives the single row.
+const ROUND_ROW_BORDER: COLORREF = rgb(72, 72, 82);
 const ALPHA: u8 = 235;
 const TIMER_ID: usize = 1;
 const REFRESH: Duration = Duration::from_secs(2);
@@ -423,6 +427,7 @@ enum Style {
     Flame,
     Heart,
     Skunk,
+    /// The single row with much rounder corners.
     Rounded,
 }
 
@@ -460,7 +465,8 @@ impl Style {
             Style::Flame => Some(&FLAME),
             Style::Heart => Some(&HEART),
             Style::Skunk => Some(&SKUNK),
-            Style::Rounded => Some(&ROUNDED),
+            // Laid out like the single row; only the window's corners differ.
+            Style::Rounded => None,
         }
     }
 }
@@ -553,25 +559,6 @@ const HEART: Outline = Outline {
     size: (46, 41),
     label: (0, 18, 100, 40),
     value: (0, 37, 100, 64),
-};
-
-/// A rectangle with quarter-circle corners (radius 16 of 100).
-const ROUNDED: Outline = Outline {
-    start: (16, 0),
-    segs: &[
-        Seg::Line(84, 0),
-        Seg::Bez([(93, 0), (100, 7), (100, 16)]),
-        Seg::Line(100, 48),
-        Seg::Bez([(100, 57), (93, 64), (84, 64)]),
-        Seg::Line(16, 64),
-        Seg::Bez([(7, 64), (0, 57), (0, 48)]),
-        Seg::Line(0, 16),
-        Seg::Bez([(0, 7), (7, 0), (16, 0)]),
-    ],
-    bbox: (0, 0, 100, 64),
-    size: (52, 33),
-    label: (0, 8, 100, 42),
-    value: (0, 40, 100, 90),
 };
 
 /// A skunk walking left, traced from a line drawing: pointed snout, small round ear,
@@ -704,10 +691,21 @@ fn set_frame(hwnd: HWND, framed: bool) {
     }
 }
 
-/// Cuts the window to the outlines, or removes the cut for the plain row.
+/// Cuts the window to the outlines or the rounded bar, or removes the cut for the plain row.
 fn apply_shape(hwnd: HWND, style: Style, n: i32) {
-    set_frame(hwnd, style.outline().is_none());
+    set_frame(hwnd, style == Style::Row);
     unsafe {
+        if style == Style::Rounded {
+            let mut c = RECT::default();
+            let _ = GetClientRect(hwnd, &mut c);
+            let d = 2 * scale(hwnd, ROUND_ROW_R);
+            // Regions leave out the right and bottom edges, hence the +1.
+            let rgn = CreateRoundRectRgn(0, 0, c.right + 1, c.bottom + 1, d, d);
+            if !rgn.is_invalid() {
+                SetWindowRgn(hwnd, Some(rgn), true);
+            }
+            return;
+        }
         let Some(o) = style.outline() else {
             SetWindowRgn(hwnd, None, true);
             return;
@@ -840,7 +838,7 @@ unsafe fn paint_shapes(hwnd: HWND, mem: HDC, client: &RECT, o: &Outline) {
     }
 }
 
-/// Default mode: a single row, the readings side by side.
+/// The single row (and the Rounded style): the readings side by side.
 unsafe fn paint_row(hwnd: HWND, mem: HDC, client: &RECT) {
     unsafe {
         let (w, h) = (client.right, client.bottom);
@@ -873,6 +871,18 @@ unsafe fn paint_row(hwnd: HWND, mem: HDC, client: &RECT) {
                 let (text, color) = c.value.unwrap_or_else(|| ("--".into(), FG_DIM));
                 draw_text(mem, &text, &cell, color, DT_RIGHT);
             }
+        }
+
+        if style() == Style::Rounded {
+            // A thin border along the cut, like the one Windows draws round the single row.
+            let d = 2 * scale(hwnd, ROUND_ROW_R);
+            let pen = CreatePen(PS_SOLID, scale(hwnd, 1), ROUND_ROW_BORDER);
+            let old_pen = SelectObject(mem, pen.into());
+            let old_brush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(mem, 0, 0, w, h, d, d);
+            SelectObject(mem, old_brush);
+            SelectObject(mem, old_pen);
+            let _ = DeleteObject(pen.into());
         }
 
         SelectObject(mem, old_font);
@@ -1240,7 +1250,9 @@ mod tests {
     fn window_sizes() {
         assert_eq!(window_size(Style::Row, 2, 96), (2 * ROW_PAD + 2 * ROW_COL_W + ROW_GAP, ROW_H));
         assert_eq!(window_size(Style::Row, 1, 96), (2 * ROW_PAD + ROW_COL_W, ROW_H));
-        for style in &Style::ALL[1..] {
+        // Rounded is the row with other corners: same size.
+        assert_eq!(window_size(Style::Rounded, 3, 96), window_size(Style::Row, 3, 96));
+        for style in Style::ALL.iter().filter(|s| s.outline().is_some()) {
             let (w, h) = style.outline().unwrap().size;
             assert_eq!(window_size(*style, 2, 96), (2 * w + SHAPE_GAP, h));
             assert_eq!(window_size(*style, 1, 96), (w, h));
@@ -1254,7 +1266,7 @@ mod tests {
 
     #[test]
     fn cells_line_up_with_window() {
-        for style in &Style::ALL[1..] {
+        for style in Style::ALL.iter().filter(|s| s.outline().is_some()) {
             let cells = shape_cells(style.outline().unwrap(), 3, 96);
             let (w, h) = window_size(*style, 3, 96);
             assert_eq!(cells[0].left, 0);
@@ -1266,7 +1278,7 @@ mod tests {
 
     #[test]
     fn outlines_fill_their_cells_and_close() {
-        for style in &Style::ALL[1..] {
+        for style in Style::ALL.iter().filter(|s| s.outline().is_some()) {
             let o = style.outline().unwrap();
             let (x0, y0, bw, bh) = o.bbox;
             // Aspect ratio of the cell matches the path to within a pixel.

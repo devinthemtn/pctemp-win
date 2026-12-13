@@ -33,7 +33,7 @@ Readings come from [LibreHardwareMonitor](https://github.com/LibreHardwareMonito
   | Network download | NET | K/M bytes per second, busiest adapter | plain |
 
   A reading your PC doesn't have (no GPU, no battery) is skipped, and the last ticked reading can't be unticked.
-- **Shape** swaps the row for one outline per reading, with the label and value inside: *Cat* (the head from the kat* app icons), *Oval*, *Flame*, *Heart*, *Skunk* or *Rounded rectangle*. The window is cut to the outlines with no frame, so only the shapes show, side by side. *Single row* goes back to the default.
+- **Shape** swaps the row for one outline per reading, with the label and value inside: *Cat* (the head from the kat* app icons), *Oval*, *Flame*, *Heart*, *Skunk*. The window is cut to the outlines with no frame, so only the shapes show, side by side. *Rounded rectangle* is the single row with much rounder corners, and *Single row* goes back to the default.
 - Temperature colours fade gradually: green, then amber, then red. GPUs throttle sooner than CPUs, so the GPU has lower thresholds:
 
   | | Green up to | Full amber at | Full red at |
