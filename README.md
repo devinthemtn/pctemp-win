@@ -17,8 +17,9 @@ Temperatures come from [LibreHardwareMonitor](https://github.com/LibreHardwareMo
 
 - It's a single row, small enough to sit on a window's title bar: 150 × 26 px with CPU and GPU, or 80 × 26 px when there's no GPU temperature (scaled with your display).
 - **Drag** anywhere on it to move it. The position is saved in `%APPDATA%\PcTemp\pos.txt`.
-- **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top* and *Exit*.
+- **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top*, *Cat outline* and *Exit*.
   *Start* runs LHM as administrator (you'll get a UAC prompt). It looks for `LibreHardwareMonitor.exe` in the saved location, next to `pctemp.exe`, under Program Files / `%LOCALAPPDATA%\Programs`, and in winget's package folder; if it can't find it, it asks you once and remembers the choice in `%APPDATA%\PcTemp\lhm.txt`.
+- **Cat outline** swaps the row for one cat head per sensor (the outline from the kat* app icons), with the label and temperature inside. The window is cut to the cat shapes, so only the cats show: 72 × 77 px per cat, side by side, and a single cat when there's no GPU. The choice is saved with the position.
 - Colours fade gradually: green, then amber, then red. GPUs throttle sooner than CPUs, so the GPU has lower thresholds:
 
   | | Green up to | Full amber at | Full red at |
