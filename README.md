@@ -38,7 +38,7 @@ To run the tests (they run the Windows test program through WSL interop): `cargo
 
 3. **Set up LibreHardwareMonitor** (below), then run `pctemp.exe`.
 
-To update, exit the widget (right-click → *Exit*), copy the new `pctemp.exe` over the old one, and start it again. To uninstall, delete `pctemp.exe`, its startup shortcut, and `%APPDATA%\PcTemp` (the saved settings).
+To update, right-click → *Check for updates…* (below). Or by hand: exit the widget (right-click → *Exit*), copy the new `pctemp.exe` over the old one, and start it again; `./install.sh` does this when you build from source. To uninstall, delete `pctemp.exe`, its startup shortcut, and `%APPDATA%\PcTemp` (the saved settings).
 
 ## Set up LibreHardwareMonitor
 
@@ -52,7 +52,7 @@ The temperatures and other readings come from LHM; the clocks work without it.
 
 - By default it's a single row small enough to sit on a window's title bar: 26 px high, 78 px wide per reading plus 8 px between (CPU and GPU: 164 px), scaled with your display. When it grows it slides left rather than run off the screen.
 - **Drag** anywhere on it to move it. The position is saved in `%APPDATA%\PcTemp\pos.txt`.
-- **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top*, *Show*, *Shape* and *Exit*.
+- **Right-click** for *Start LibreHardwareMonitor*, *Locate LibreHardwareMonitor…*, *Always on top*, *Show*, *Shape*, *Check for updates…* and *Exit*.
   *Start* runs LHM as administrator (you'll get a UAC prompt). It looks for `LibreHardwareMonitor.exe` in the saved location, next to `pctemp.exe`, under Program Files / `%LOCALAPPDATA%\Programs`, and in winget's package folder; if it can't find it, it asks you once and remembers the choice in `%APPDATA%\PcTemp\lhm.txt`.
 - **Show** picks the readings, any mix at once (CPU and GPU temperature by default):
 
@@ -79,6 +79,7 @@ The temperatures and other readings come from LHM; the clocks work without it.
   | GPU | 55 °C | 65 °C | 80 °C |
 
   Between those points the colour blends smoothly, for example orange halfway between amber and red.
+- **Check for updates…** asks GitHub for the latest release; it's the only time the widget goes online. If there's a newer version it offers to install it: it downloads `pctemp.exe`, checks it against the SHA-256 checksum GitHub publishes for the release, puts it in place of the running copy (the old one is kept as `pctemp.exe.old` until the next start) and restarts with the same settings. This needs `pctemp.exe` to be in a folder you can write to, such as `%LOCALAPPDATA%\Programs\PcTemp`.
 - It shows `LHM: no data` when it can't reach LHM's web server, and `--` for a sensor it can't find.
 
 ## App icon

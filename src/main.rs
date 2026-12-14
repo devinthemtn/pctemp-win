@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod sensors;
+mod update;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,6 +36,9 @@ const CMD_TOPMOST: usize = 1;
 const CMD_EXIT: usize = 2;
 const CMD_START_LHM: usize = 3;
 const CMD_LOCATE_LHM: usize = 4;
+const CMD_UPDATE: usize = 5;
+/// Posted by the update thread when it has an `update::Outcome` in `UPDATE_RESULT`.
+const WM_APP_UPDATE: u32 = WM_APP + 1;
 /// Shape submenu: CMD_STYLE + Style::id().
 const CMD_STYLE: usize = 10;
 /// Show submenu: CMD_SHOW + index in Metric::ALL.
@@ -62,6 +66,10 @@ static STYLE: AtomicU8 = AtomicU8::new(0);
 /// Readings ticked in the Show menu, one `Metric::bit()` each.
 static SHOWN: AtomicU32 = AtomicU32::new(DEFAULT_SHOWN);
 /// (width, height, style) the window shape was last built for.
+/// A check or download is running; the menu item is greyed out meanwhile.
+static UPDATING: AtomicBool = AtomicBool::new(false);
+static UPDATE_RESULT: Mutex<Option<update::Outcome>> = Mutex::new(None);
+
 static LAST_SHAPE: Mutex<Option<(i32, i32, Style)>> = Mutex::new(None);
 
 fn style() -> Style {
@@ -1007,6 +1015,8 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
             let _ = AppendMenuW(menu, MF_POPUP, shapes.0 as usize, w!("Shape"));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let update_flags = if UPDATING.load(Ordering::Relaxed) { MF_STRING | MF_GRAYED } else { MF_STRING };
+        let _ = AppendMenuW(menu, update_flags, CMD_UPDATE, w!("Check for updates..."));
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit"));
 
         let _ = SetForegroundWindow(hwnd);
@@ -1037,6 +1047,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
                     save_settings(hwnd);
                 }
             }
+            CMD_UPDATE => run_update(hwnd, update::check),
             CMD_START_LHM => start_lhm(hwnd),
             CMD_LOCATE_LHM => {
                 let _ = pick_lhm(hwnd);
@@ -1045,6 +1056,63 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32) {
                 let _ = DestroyWindow(hwnd);
             }
             _ => {}
+        }
+    }
+}
+
+// ---------- updates ----------
+
+/// Runs `job` (a GitHub check or a download) off the UI thread and posts its outcome back.
+fn run_update(hwnd: HWND, job: impl FnOnce() -> update::Outcome + Send + 'static) {
+    if UPDATING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let target = hwnd.0 as usize;
+    std::thread::spawn(move || {
+        let outcome = job();
+        *UPDATE_RESULT.lock().unwrap() = Some(outcome);
+        let _ = unsafe { PostMessageW(Some(HWND(target as *mut _)), WM_APP_UPDATE, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+fn message_box(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let text = wide(text);
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("PC Temp"), flags) }
+}
+
+fn update_finished(hwnd: HWND) {
+    UPDATING.store(false, Ordering::Relaxed);
+    let Some(outcome) = UPDATE_RESULT.lock().unwrap().take() else { return };
+    match outcome {
+        update::Outcome::UpToDate => {
+            message_box(hwnd, &format!("PC Temp {} is up to date.", update::CURRENT), MB_ICONINFORMATION);
+        }
+        update::Outcome::Available(r) => {
+            let text = format!(
+                "PC Temp {} is available (you have {}).\n\nDownload it, replace this copy and restart?",
+                r.version,
+                update::CURRENT
+            );
+            if message_box(hwnd, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                run_update(hwnd, move || update::download_and_install(&r));
+            }
+        }
+        update::Outcome::Installed(exe) => {
+            // Save first so the new copy starts where this one is.
+            save_settings(hwnd);
+            match std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn() {
+                Ok(_) => {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+                Err(e) => {
+                    let text = format!("The update is installed, but it couldn't be started ({e}). Start PC Temp again.");
+                    message_box(hwnd, &text, MB_ICONWARNING);
+                }
+            }
+        }
+        update::Outcome::Failed(why) => {
+            let text = format!("{why}\n\nYou can still update by hand from {}", update::RELEASES_PAGE);
+            message_box(hwnd, &text, MB_ICONWARNING);
         }
     }
 }
@@ -1079,6 +1147,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_TIMER => {
                 fit_size(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_APP_UPDATE => {
+                update_finished(hwnd);
                 LRESULT(0)
             }
             WM_EXITSIZEMOVE => {
@@ -1116,6 +1188,7 @@ fn main() -> windows::core::Result<()> {
     // Optional first argument: LHM web server port (default 8085).
     let port = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(8085);
     sensors::spawn(shared, port, REFRESH);
+    update::clean_up_old();
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
