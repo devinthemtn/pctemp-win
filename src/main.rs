@@ -11,6 +11,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::HiDpi::*;
@@ -136,13 +137,15 @@ enum Metric {
     DiskTemp,
     Battery,
     NetDown,
+    LocalTime,
+    UtcTime,
 }
 
 /// CPU and GPU temperature, as before the Show menu existed.
 const DEFAULT_SHOWN: u32 = 0b11;
 
 impl Metric {
-    const ALL: [Metric; 9] = [
+    const ALL: [Metric; 11] = [
         Metric::CpuTemp,
         Metric::GpuTemp,
         Metric::CpuLoad,
@@ -152,6 +155,8 @@ impl Metric {
         Metric::DiskTemp,
         Metric::Battery,
         Metric::NetDown,
+        Metric::LocalTime,
+        Metric::UtcTime,
     ];
 
     fn index(self) -> usize {
@@ -175,6 +180,8 @@ impl Metric {
             Metric::DiskTemp => "DISK",
             Metric::Battery => "BAT",
             Metric::NetDown => "NET",
+            Metric::LocalTime => "TIME",
+            Metric::UtcTime => "UTC",
         }
     }
 
@@ -189,6 +196,8 @@ impl Metric {
             Metric::DiskTemp => w!("Disk temperature"),
             Metric::Battery => w!("Battery charge"),
             Metric::NetDown => w!("Network download"),
+            Metric::LocalTime => w!("Current time"),
+            Metric::UtcTime => w!("UTC time"),
         }
     }
 
@@ -203,6 +212,16 @@ impl Metric {
             Metric::DiskTemp => r.disk_temp,
             Metric::Battery => r.battery,
             Metric::NetDown => r.net_down,
+            Metric::LocalTime | Metric::UtcTime => None,
+        }
+    }
+
+    /// Minutes since midnight for the clocks; they don't come from LHM.
+    fn minutes(self, clock: &Clock) -> Option<u16> {
+        match self {
+            Metric::LocalTime => Some(clock.local),
+            Metric::UtcTime => Some(clock.utc),
+            _ => None,
         }
     }
 
@@ -223,8 +242,26 @@ impl Metric {
                 (format_gb(v), color)
             }
             Metric::NetDown => (format_speed(v), FG_PLAIN),
+            Metric::LocalTime | Metric::UtcTime => (format_clock(v as u16), FG_PLAIN),
         }
     }
+}
+
+/// The time of day, local and UTC, in minutes since midnight.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Clock {
+    local: u16,
+    utc: u16,
+}
+
+fn clock_now() -> Clock {
+    let minutes = |t: SYSTEMTIME| t.wHour * 60 + t.wMinute;
+    unsafe { Clock { local: minutes(GetLocalTime()), utc: minutes(GetSystemTime()) } }
+}
+
+/// 24-hour 09:05
+fn format_clock(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
 }
 
 /// 3.4G, 34G, 1.2T
@@ -253,22 +290,32 @@ struct Cell {
     value: Option<(String, COLORREF)>,
 }
 
+/// Stands in for every LHM reading when LHM can't be reached.
+const LHM_LABEL: &str = "LHM";
+
 /// What to draw for the ticked readings. A ticked reading this PC doesn't have (no GPU,
 /// no battery) is left out, except the CPU temperature, which shows "--" so the widget
-/// never ends up empty. Without LHM there is a single "LHM" cell.
-fn cells(shown: u32, state: Option<Readings>) -> Vec<Cell> {
-    let Some(r) = state else {
-        return vec![Cell { label: "LHM", value: None }];
-    };
+/// never ends up empty. Without LHM a single "LHM" cell replaces the LHM readings; the
+/// clocks still show.
+fn cells(shown: u32, state: Option<Readings>, clock: &Clock) -> Vec<Cell> {
     let ticked: Vec<Metric> = Metric::ALL.into_iter().filter(|m| shown & m.bit() != 0).collect();
-    let mut out: Vec<Cell> = ticked
-        .iter()
-        .filter_map(|&m| match m.reading(&r) {
-            Some(v) => Some(Cell { label: m.label(), value: Some(m.display(v, &r)) }),
-            None if m == Metric::CpuTemp => Some(Cell { label: m.label(), value: None }),
-            None => None,
-        })
-        .collect();
+    let mut out = Vec::new();
+    if state.is_none() {
+        out.push(Cell { label: LHM_LABEL, value: None });
+    }
+    for &m in &ticked {
+        let cell = |value| Cell { label: m.label(), value };
+        if let Some(min) = m.minutes(clock) {
+            out.push(cell(Some(m.display(min as f32, &state.unwrap_or_default()))));
+            continue;
+        }
+        let Some(r) = &state else { continue };
+        match m.reading(r) {
+            Some(v) => out.push(cell(Some(m.display(v, r)))),
+            None if m == Metric::CpuTemp => out.push(cell(None)),
+            None => {}
+        }
+    }
     if out.is_empty() {
         let first = ticked.first().copied().unwrap_or(Metric::CpuTemp);
         out.push(Cell { label: first.label(), value: None });
@@ -668,10 +715,17 @@ fn window_size(style: Style, n: i32, dpi: i32) -> (i32, i32) {
     (w * dpi / 96, h * dpi / 96)
 }
 
-/// How many columns the row needs: "LHM: no data" takes two.
-fn cell_count(style: Style, cells: &[Cell], connected: bool) -> i32 {
-    let n = cells.len() as i32;
-    if style.outline().is_none() && !connected { n.max(2) } else { n }
+/// Row columns a cell takes: "LHM: no data" takes two.
+fn row_span(c: &Cell) -> i32 {
+    if c.label == LHM_LABEL { 2 } else { 1 }
+}
+
+/// How many columns (row) or outlines (shapes) the cells need.
+fn cell_count(style: Style, cells: &[Cell]) -> i32 {
+    match style.outline() {
+        Some(_) => cells.len() as i32,
+        None => cells.iter().map(row_span).sum(),
+    }
 }
 
 /// Windows 11 draws a thin border and rounded corners around the window rectangle,
@@ -806,7 +860,7 @@ unsafe fn paint_shapes(hwnd: HWND, mem: HDC, client: &RECT, o: &Outline) {
         let _ = DeleteObject(bg.into());
         SetBkMode(mem, TRANSPARENT);
 
-        let cells = cells(shown(), readings());
+        let cells = cells(shown(), readings(), &clock_now());
 
         let pen = CreatePen(PS_SOLID, scale(hwnd, SHAPE_PEN), SHAPE_STROKE);
         let old_pen = SelectObject(mem, pen.into());
@@ -858,24 +912,26 @@ unsafe fn paint_row(hwnd: HWND, mem: HDC, client: &RECT) {
 
         let pad = scale(hwnd, ROW_PAD);
         let gap = scale(hwnd, ROW_GAP);
-        let state = readings();
 
-        if state.is_none() {
-            draw_text(mem, "LHM: no data", client, FG_DIM, DT_CENTER);
-        } else {
-            // One row, one column per reading, so it fits in a title bar.
-            let cols = cells(shown(), state);
-            let n = cols.len() as i32;
-            let col_w = (w - 2 * pad - gap * (n - 1)) / n;
-            for (i, c) in cols.into_iter().enumerate() {
-                let left = pad + i as i32 * (col_w + gap);
-                let cell = RECT { left, top: 0, right: left + col_w, bottom: h };
-                SelectObject(mem, label_font.into());
-                draw_text(mem, c.label, &cell, FG_DIM, DT_LEFT);
-                SelectObject(mem, value_font.into());
-                let (text, color) = c.value.unwrap_or_else(|| ("--".into(), FG_DIM));
-                draw_text(mem, &text, &cell, color, DT_RIGHT);
+        // One row, one column per reading, so it fits in a title bar.
+        let cols = cells(shown(), readings(), &clock_now());
+        let n = cell_count(Style::Row, &cols);
+        let col_w = (w - 2 * pad - gap * (n - 1)) / n;
+        let mut col = 0;
+        for c in cols {
+            let span = row_span(&c);
+            let left = pad + col * (col_w + gap);
+            let cell = RECT { left, top: 0, right: left + span * col_w + (span - 1) * gap, bottom: h };
+            col += span;
+            SelectObject(mem, label_font.into());
+            if c.label == LHM_LABEL {
+                draw_text(mem, "LHM: no data", &cell, FG_DIM, DT_CENTER);
+                continue;
             }
+            draw_text(mem, c.label, &cell, FG_DIM, DT_LEFT);
+            SelectObject(mem, value_font.into());
+            let (text, color) = c.value.unwrap_or_else(|| ("--".into(), FG_DIM));
+            draw_text(mem, &text, &cell, color, DT_RIGHT);
         }
 
         if style() == Style::Rounded {
@@ -900,9 +956,9 @@ unsafe fn paint_row(hwnd: HWND, mem: HDC, client: &RECT) {
 /// when there is no GPU), keeping the top-left corner in place, and rebuilds the window shape
 /// when the size or mode changed.
 fn fit_size(hwnd: HWND) {
-    let state = readings();
     let style = style();
-    let n = cell_count(style, &cells(shown(), state), state.is_some());
+    // The clock only changes the text, not the size.
+    let n = cell_count(style, &cells(shown(), readings(), &Clock::default()));
     let (w, h) = window_size(style, n, dpi_of(hwnd));
     let mut r = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && (r.right - r.left != w || r.bottom - r.top != h) {
@@ -1218,17 +1274,36 @@ mod tests {
     #[test]
     fn cells_follow_the_ticks_and_skip_missing_readings() {
         let r = readings();
-        let labels = |shown, state| cells(shown, state).iter().map(|c| c.label).collect::<Vec<_>>();
+        let clock = Clock::default();
+        let labels = |shown, state| cells(shown, state, &clock).iter().map(|c| c.label).collect::<Vec<_>>();
         // No GPU on this PC: the GPU column is left out, CPU stays.
         assert_eq!(labels(DEFAULT_SHOWN, Some(r)), ["CPU"]);
         let all = (1 << Metric::ALL.len()) - 1;
-        assert_eq!(labels(all, Some(r)), ["CPU", "LOAD", "RAM", "FREE", "DISK", "BAT", "NET"]);
+        assert_eq!(labels(all, Some(r)), ["CPU", "LOAD", "RAM", "FREE", "DISK", "BAT", "NET", "TIME", "UTC"]);
         // CPU temperature shows "--" without a reading; others disappear.
         let empty = Readings::default();
-        assert_eq!(cells(DEFAULT_SHOWN, Some(empty)), [Cell { label: "CPU", value: None }]);
+        assert_eq!(cells(DEFAULT_SHOWN, Some(empty), &clock), [Cell { label: "CPU", value: None }]);
         // Only missing readings ticked: still one cell, never an empty widget.
         assert_eq!(labels(Metric::GpuLoad.bit(), Some(empty)), ["GPU%"]);
-        assert_eq!(labels(all, None), ["LHM"]);
+        // Without LHM the clocks still show, after the LHM cell.
+        assert_eq!(labels(all, None), ["LHM", "TIME", "UTC"]);
+        assert_eq!(labels(DEFAULT_SHOWN, None), ["LHM"]);
+    }
+
+    #[test]
+    fn clocks_show_hours_and_minutes() {
+        let clock = Clock { local: 9 * 60 + 5, utc: 23 * 60 + 59 };
+        let both = Metric::LocalTime.bit() | Metric::UtcTime.bit();
+        assert_eq!(
+            cells(both, None, &clock)[1..],
+            [
+                Cell { label: "TIME", value: Some(("09:05".into(), FG_PLAIN)) },
+                Cell { label: "UTC", value: Some(("23:59".into(), FG_PLAIN)) },
+            ]
+        );
+        assert_eq!(format_clock(0), "00:00");
+        // Clocks alone, with LHM: no "--" CPU cell is added.
+        assert_eq!(cells(both, Some(readings()), &clock).len(), 2);
     }
 
     #[test]
@@ -1264,9 +1339,11 @@ mod tests {
             assert_eq!(window_size(*style, 2, 192), (2 * (2 * w + SHAPE_GAP), 2 * h));
         }
         // "LHM: no data" needs two row columns, but a single shape.
-        let lhm = cells(DEFAULT_SHOWN, None);
-        assert_eq!(cell_count(Style::Row, &lhm, false), 2);
-        assert_eq!(cell_count(Style::Cat, &lhm, false), 1);
+        let lhm = cells(DEFAULT_SHOWN, None, &Clock::default());
+        assert_eq!(cell_count(Style::Row, &lhm), 2);
+        assert_eq!(cell_count(Style::Cat, &lhm), 1);
+        let lhm_and_time = cells(Metric::LocalTime.bit(), None, &Clock::default());
+        assert_eq!(cell_count(Style::Row, &lhm_and_time), 3);
     }
 
     #[test]
